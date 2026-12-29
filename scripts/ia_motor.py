@@ -113,6 +113,59 @@ def validar(d):
                 raise ValueError(f'{motor}: autorizada deve ser booleano e autorizacao deve ser texto')
 
 
+def conta_em_uso(motor):
+    """Pasta da conta escolhida, lida do arquivo a CADA chamada (Nei, 29/12/2026): processo que já estava de pé pega a troca
+    no passo seguinte; a chamada em andamento termina na conta em que começou. '' = pasta padrão do CLI.
+    Vencem o arquivo: CC_CONTA_FORCE, CODEX_CONTA e pasta posta à mão no ambiente (mesma regra do claude-conta.sh).
+    No Codex não há marca de quem pôs a pasta: se ela é uma das três contas, vale o arquivo; para forçar, CODEX_CONTA."""
+    casa, amb = Path.home(), os.environ.get('CLAUDE_CONFIG_DIR' if motor == 'claude' else 'CODEX_HOME', '')
+    try:
+        txt = (Path(os.environ.get('INEMA_CONTA_DIR') or casa/'.config/inema').expanduser()/f'{motor}-conta.env').read_text()
+    except OSError:
+        txt = None                                # outra máquina ou contêiner: vale o ambiente, como antes
+    if motor == 'claude':
+        forcada = {'nei': '', 'inematds': str(casa/'.claude-inematds')}.get(os.environ.get('CC_CONTA_FORCE'))
+        if forcada is not None:
+            return forcada
+        if txt is None or amb != os.environ.get('CLAUDE_CONTA_AUTO', ''):
+            return amb
+        m = re.search(r'^CLAUDE_CONFIG_DIR=(.*)$', txt, re.M)
+        return m.group(1).strip().strip('"\'') if m else ''
+    conhecidas = {'', *(str(casa/p) for p in ('.codex', '.codex-2', '.codex-tec'))}
+    m = re.search(r'^CODEX_HOME=(.+)$', txt or '', re.M)
+    return amb if not m or os.environ.get('CODEX_CONTA') or amb not in conhecidas else m.group(1).strip().strip('"\'')
+
+
+def conta_de(c):
+    """Pasta da conta desta chamada: a fixada em `_conta`, a escrita na etapa ou a em uso. '' = padrão do CLI."""
+    if '_conta' in c:
+        return c['_conta']
+    escrita = c.get('claude_dir' if c['motor'] == 'claude' else 'codex_home')
+    p = str(Path(escrita).expanduser().resolve()) if escrita else conta_em_uso(c['motor'])
+    p = str(Path(p).expanduser()) if p else ''
+    return '' if c['motor'] == 'claude' and p == str(Path.home()/'.claude') else p   # com a variável, a padrão perderia o ~/.claude.json
+
+
+def aplicar_contas(env, c):
+    """Põe no ambiente do CLI a conta desta chamada e, para o outro motor, a em uso (agente pode chamar os dois)."""
+    for motor, var in (('claude', 'CLAUDE_CONFIG_DIR'), ('codex', 'CODEX_HOME')):
+        minha = bool(c) and c.get('motor') == motor
+        pasta = conta_de(c) if minha else conta_em_uso(motor)
+        manual = motor == 'claude' and env.get(var, '') != env.get('CLAUDE_CONTA_AUTO', '')
+        if pasta:
+            env[var] = pasta
+        else:
+            env.pop(var, None)
+        if motor == 'claude' and minha and c.get('claude_dir'):
+            env['CLAUDE_CONTA_AUTO'] = 'etapa'     # conta da etapa: um terminal aberto lá dentro não troca de volta
+            env.pop('CC_CONTA_FORCE', None)
+        elif motor == 'claude' and not manual:
+            if pasta:
+                env['CLAUDE_CONTA_AUTO'] = pasta
+            else:
+                env.pop('CLAUDE_CONTA_AUTO', None)
+
+
 def ambiente(c=None):
     # Os CLIs continuam exclusivamente na assinatura, mesmo se o chamador exportou uma key.
     env = dict(os.environ)
@@ -120,8 +173,7 @@ def ambiente(c=None):
         if (k.startswith(('ANTHROPIC_', 'OPENAI_', 'CLAUDE_CODE_USE_', 'CLAUDE_CODE_EFFORT'))
                 or k in {'CODEX_API_KEY', 'OPENROUTER_API_KEY', 'CLAUDECODE', 'CLAUDE_MODEL', 'CLAUDE_EFFORT', 'CLAUDE_CODE_SUBAGENT_MODEL'}):
             env.pop(k, None)
-    if c and c.get('motor') == 'codex' and c.get('codex_home'):
-        env['CODEX_HOME'] = str(Path(c['codex_home']).expanduser().resolve())
+    aplicar_contas(env, c)
     env['PATH'] = str(Path.home()/'.npm-global/bin') + ':' + str(Path.home()/'.local/bin') + ':' + env.get('PATH', '')
     return env
 
@@ -131,7 +183,7 @@ def herdar_usuario(c):
     os bloqueios de leitura, a telemetria e a troca de modelo em recusa. Sem o settings.json, valem os bloqueios fixos."""
     negar, env, troca = ['Read(~/.ssh/**)', 'Read(~/.aws/credentials)'], {}, True
     try:
-        pasta = Path(c.get('claude_dir') or os.environ.get('CLAUDE_CONFIG_DIR') or Path.home()/'.claude').expanduser()
+        pasta = Path(conta_de(c) or Path.home()/'.claude')
         s = json.loads((pasta/'settings.json').read_text())
         negar += [r for r in s.get('permissions', {}).get('deny', []) if r not in negar]
         env = {k: v for k, v in s.get('env', {}).items() if k.startswith('OTEL_') or k == 'CLAUDE_CODE_ENABLE_TELEMETRY'}
@@ -175,7 +227,7 @@ def comando(c, ferramentas='', agente=False, saida=None):
                 '-c', prefixo + '.enabled=true',
                 '-c', prefixo + '.enabled_tools=' + json.dumps(metodos),
                 '-c', prefixo + '.default_tools_approval_mode="approve"']
-        home = Path(c.get('codex_home') or os.environ.get('CODEX_HOME', Path.home()/'.codex')).expanduser()
+        home = Path(conta_de(c) or Path.home()/'.codex')
         config = home/'config.toml'
         if config.exists():
             conf = tomllib.loads(config.read_text())
@@ -344,6 +396,7 @@ def executar(etapa, pedido, pasta, *, arquivos=(), imagens=(), ferramentas='', a
             res, info = chamar_api(c, api, prompt, imagens)
             evento.update(info)
         else:
+            c = {**c, '_conta': conta_de(c)}   # a mesma conta do começo ao fim desta chamada
             with tempfile.TemporaryDirectory(prefix='inema-ia-') as tmp:
                 out = Path(tmp)/'resposta.txt'
                 cmd = comando(c, ferramentas, agente, out)
