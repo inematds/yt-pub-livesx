@@ -674,6 +674,23 @@ def _registrar_estilo_thumb(estilo, frase):
         pass
 
 
+def _env_codex():
+    """Conta do Codex em uso, lida do arquivo a cada capa (Nei, 29/12/2026): o agendador fica dias de pe e seguia na conta
+    velha. Vencem o arquivo: CODEX_CONTA e pasta posta a mao no ambiente. Mesma regra do ia_motor.py."""
+    env, casa = dict(os.environ), os.path.expanduser('~')
+    conhecidas = {'', *(os.path.join(casa, p) for p in ('.codex', '.codex-2', '.codex-tec'))}
+    if not env.get('CODEX_CONTA') and env.get('CODEX_HOME', '') in conhecidas:
+        try:
+            with open(os.path.join(casa, '.config/inema/codex-conta.env')) as f:
+                for linha in f:
+                    pasta = linha.strip()[len('CODEX_HOME='):] if linha.startswith('CODEX_HOME=') else ''
+                    if pasta:
+                        env['CODEX_HOME'] = pasta
+        except OSError:
+            pass
+    return env
+
+
 def _arte_codex(cena, timeout=900, rosto=None, frase=None, estilo=None, marca=''):
     """Gera a arte 16:9 da thumb no Codex image_gen, pela assinatura.
     Sem frase: arte sem texto (o texto entra depois, por cima).
@@ -728,7 +745,7 @@ def _arte_codex(cena, timeout=900, rosto=None, frase=None, estilo=None, marca=''
             cmd += ['-i', rosto]
         r = subprocess.run(
             cmd + ['-'],
-            input=prompt, cwd=work, capture_output=True, text=True, timeout=timeout)
+            input=prompt, cwd=work, capture_output=True, text=True, timeout=timeout, env=_env_codex())
         png = os.path.join(work, 'arte.png')
         if not os.path.exists(png) or os.path.getsize(png) == 0:
             raise RuntimeError(f'codex nao gerou arte.png (code {r.returncode}): '
